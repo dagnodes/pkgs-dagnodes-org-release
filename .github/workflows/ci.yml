@@ -1,0 +1,327 @@
+name: CI
+
+# Build, sign, and publish the dagnodes-org-release bootstrap package. Mirrors the shape of the
+# tools-agent-tools-restricted release pipeline: projects sign their own RPMs and NOTIFY the central
+# dagnodes/pkgs repo, which serves pkgs.dagnodes.org. The channel follows the tag, never the branch:
+# vX.Y.Z -> GitHub Release + pkgs.dagnodes.org, vX.Y.Z-rc.N -> GitHub prerelease, no tag -> nothing.
+on:
+  push:
+    branches: [main, develop]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+# The served distributions, as <dist tag>=<build image>: each one is a build of the package
+# whose dist tag routes it into its tree at pkgs.dagnodes.org (.el9 -> el/9, .fc44 -> fedora/44),
+# built inside that distribution's own container so the spec's `%if 0%{?fedora}` selects the
+# family's .repo from the distribution's own macros. Adding a distribution is one entry here.
+env:
+  RPM_TARGETS: el9=quay.io/rockylinux/rockylinux:9 el10=quay.io/rockylinux/rockylinux:10 fc44=quay.io/fedora/fedora:44
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a tag run: a re-tag (the documented recovery for a tag/VERSION mismatch) must
+  # not cancel a release publish already in flight for that ref.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  # Every push/PR: lint the scripts and prove the spec builds a complete package in every served
+  # distribution's toolchain, using a throwaway payload key (no secret needed). Unsigned, dev NEVRA,
+  # artifact only -- so a broken spec or %install surfaces before a release tag.
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      - name: Install ShellCheck 0.10.0
+        run: |
+          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz | tar -xJ
+          sudo install shellcheck-v0.10.0/shellcheck /usr/local/bin/shellcheck
+
+      - name: Lint packaging scripts
+        run: shellcheck packaging/sign-rpms.sh packaging/check-version.sh
+
+      # rpm supplies rpm2cpio for the payload assertion after the builds.
+      - name: Install podman + rpm
+        run: sudo apt-get update && sudo apt-get install -y podman rpm
+
+      - name: Compute dev Release
+        id: relver
+        run: echo "release=0.${{ github.run_number }}.git$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      # A throwaway signing key stands in for the org key so the spec's payload install
+      # (%{_gpgkeyfile}) has a real armored key to place -- the dev RPMs are never signed or
+      # published, so the key is discarded with the container.
+      - name: Build the package in every served distribution's toolchain (unsigned smoke test)
+        env:
+          DEV_RELEASE: ${{ steps.relver.outputs.release }}
+        run: |
+          set -euo pipefail
+          for target in ${RPM_TARGETS}; do
+            tag="${target%%=*}"; image="${target#*=}"
+            podman run --rm -v "${PWD}:/src" -w /src \
+              -e DEV_RELEASE -e "TAG=${tag}" \
+              "${image}" bash -eo pipefail -c '
+                dnf -y install rpm-build make gnupg2 >/dev/null
+                gh="$(mktemp -d)"
+                GNUPGHOME="$gh" gpg --batch --pinentry-mode loopback --passphrase "" --quiet \
+                  --quick-generate-key "DagNodes Dev Throwaway <dev@localhost>" rsa2048 sign 1d
+                GNUPGHOME="$gh" gpg --batch --armor --export > packaging/RPM-GPG-KEY-dagnodes-org
+                make -C packaging rpm DIST=".${TAG}" RPM_RELEASE="${DEV_RELEASE}"
+              '
+          done
+          # The build-time family selection is the point of the per-distribution build, so assert
+          # it: the Fedora package carries the fedora/ baseurl and the EL packages the el/ one.
+          for rpm in packaging/rpmbuild/RPMS/noarch/*.noarch.rpm; do
+            case "${rpm}" in *.fc*) want=fedora ;; *) want=el ;; esac
+            rpm2cpio "${rpm}" | cpio -i --quiet --to-stdout ./etc/yum.repos.d/dagnodes-org.repo \
+              | grep -q "^baseurl=https://pkgs.dagnodes.org/${want}/" \
+              || { echo "::error::$(basename "${rpm}") does not carry the ${want}/ baseurl"; exit 1; }
+          done
+          mkdir -p dist-rpms
+          find packaging/rpmbuild/RPMS -name '*.rpm' -exec cp {} dist-rpms/ \;
+          echo "built:"; ls -1 dist-rpms
+
+      - name: Upload dev RPM artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: dagnodes-org-release-dev-${{ steps.relver.outputs.release }}
+          path: dist-rpms/*.rpm
+          retention-days: 14
+
+  # Release tags publish; an rc tag is the proof of a pipeline change. Runs on a v*.*.* tag alone,
+  # never on pull_request or workflow_dispatch, and reads its secrets from the `release`
+  # environment, whose deployment policy admits such a tag and nothing else: a fork PR or a branch
+  # run cannot reference the environment and so cannot see the signing key. Process contract:
+  # the README's Releasing section.
+  release:
+    environment: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      # Recovery for a mismatch is fix VERSION/%changelog and re-tag.
+      - name: Verify tag, VERSION, and %changelog agree
+        run: bash packaging/check-version.sh "${GITHUB_REF_NAME}"
+
+      # Final tags leave Release empty (-> "1"); RC tags build 0.rcN. A dashed tag that is not
+      # vX.Y.Z-rc.N fails here (allowlist).
+      - name: Classify the tag and compute RPM_RELEASE
+        id: relmode
+        run: |
+          prerelease=false rpm_release=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.([0-9]+)$ ]] \
+              || { echo "::error::prerelease tag ${GITHUB_REF_NAME} is not vX.Y.Z-rc.N"; exit 1; }
+            prerelease=true rpm_release="0.rc${BASH_REMATCH[1]}"
+          fi
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "rpm_release=${rpm_release}" >> "$GITHUB_OUTPUT"
+
+      # Validate every release prerequisite BEFORE building or publishing, so a misconfigured
+      # secret fails the job while nothing has shipped. Signing is MANDATORY: a missing or unusable
+      # secret fails here instead of shipping unsigned. Proves the key imports, is the org signing
+      # key, and the dispatch token reaches dagnodes/pkgs; the full rpmsign+verify chain is proven by
+      # the in-container selftest below, also before anything is published.
+      - name: Preflight release prerequisites
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_SIGNING_PASSPHRASE: ${{ secrets.GPG_SIGNING_PASSPHRASE }}
+          RPM_REPO_DISPATCH_TOKEN: ${{ secrets.RPM_REPO_DISPATCH_TOKEN }}
+          # The org signing key, pinned by its PRIMARY fingerprint -- the one pkgs.dagnodes.org serves
+          # and this package ships. A subkey rotation keeps the primary, so this pin survives one; a
+          # different primary is a different key, and a planned primary rotation changes this line
+          # in the same reviewed change.
+          ORG_SIGNING_PRIMARY_FPR: DA96EBDF01A6A635B1B4C28E4979D56134061DC2
+        run: |
+          # Each message names the fix: the secret belongs to the `release` environment of this
+          # repository, and the operator sets it with `gh secret set` (README, Releasing).
+          [[ -n "${GPG_SIGNING_KEY}" ]] \
+            || { echo "::error::GPG_SIGNING_KEY is empty: the release environment holds no secret of that name. Set the signing-subkey export: gh secret set GPG_SIGNING_KEY --env release -R ${GITHUB_REPOSITORY} < signing-subkey.asc"; exit 1; }
+          [[ -n "${GPG_SIGNING_PASSPHRASE}" ]] \
+            || { echo "::error::GPG_SIGNING_PASSPHRASE is empty: the release environment holds no secret of that name. Set the signing subkey's passphrase: gh secret set GPG_SIGNING_PASSPHRASE --env release -R ${GITHUB_REPOSITORY}"; exit 1; }
+          [[ -n "${RPM_REPO_DISPATCH_TOKEN}" ]] \
+            || { echo "::error::RPM_REPO_DISPATCH_TOKEN is empty: the release environment holds no secret of that name. Set a fine-grained token with contents: write on dagnodes/pkgs, which the publish to pkgs.dagnodes.org dispatches with: gh secret set RPM_REPO_DISPATCH_TOKEN --env release -R ${GITHUB_REPOSITORY}"; exit 1; }
+          # The container stdin protocol reads the passphrase as the first line; a multi-line value
+          # would silently truncate there and corrupt the key read that follows.
+          [[ "${GPG_SIGNING_PASSPHRASE}" != *$'\n'* ]] \
+            || { echo "::error::GPG_SIGNING_PASSPHRASE must be single-line"; exit 1; }
+
+          # gpg must import into a keyring DIRECTORY to verify a usable secret key. Keep it on
+          # tmpfs (/dev/shm, RAM) so the key never lands on persistent disk, and wipe on exit. The
+          # key text arrives on stdin, never a temp file.
+          gnupghome="$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d)"
+          trap 'rm -rf "${gnupghome}"' EXIT
+          printf '%s\n' "${GPG_SIGNING_KEY}" | GNUPGHOME="${gnupghome}" gpg --batch --quiet --import \
+            || { echo "::error::GPG_SIGNING_KEY did not import: the value is not an ASCII-armored key block. Export the signing subkey with gpg --armor --export-secret-subkeys '<subkey-fpr>!' and set it again: gh secret set GPG_SIGNING_KEY --env release -R ${GITHUB_REPOSITORY} < signing-subkey.asc"; exit 1; }
+          GNUPGHOME="${gnupghome}" gpg --batch --with-colons --list-secret-keys | grep -q '^sec:' \
+            || { echo "::error::GPG_SIGNING_KEY carries no secret key: the value is a public key, or an export without the secret part. Export the signing subkey with gpg --armor --export-secret-subkeys '<subkey-fpr>!' and set it again: gh secret set GPG_SIGNING_KEY --env release -R ${GITHUB_REPOSITORY} < signing-subkey.asc"; exit 1; }
+
+          # State the imported key's identity -- fingerprints are public, the served key file
+          # carries them -- and refuse any key but the pinned one before the RPM is built with it.
+          # Signed by another key, the package would pass the runner's self-consistent re-verify
+          # and publish, ship the wrong public key as its payload, and be dropped by dagnodes/pkgs as
+          # not the org key's, behind a tag that cannot move.
+          have="$(GNUPGHOME="${gnupghome}" gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr"{print $10; exit}')"
+          echo "imported signing key: primary ${have}"
+          GNUPGHOME="${gnupghome}" gpg --batch --with-colons --list-keys "${have}" | awk -F: '$1=="sub"{s=1; next} $1=="fpr" && s {print "  subkey " $10; s=0}'
+          [[ "${have}" == "${ORG_SIGNING_PRIMARY_FPR}" ]] \
+            || { echo "::error::GPG_SIGNING_KEY is key ${have}, not the org signing key ${ORG_SIGNING_PRIMARY_FPR} whose public part pkgs.dagnodes.org serves. A different primary is a different key, not a rotation: set the export of the org key's signing subkey. A planned primary rotation changes ORG_SIGNING_PRIMARY_FPR in this workflow in the same change"; exit 1; }
+
+          # Surface the HTTP status so an operator tells a bad token (401) from a missing grant
+          # (403/404) at a glance -- gh prints "(HTTP NNN)" on stderr.
+          if ! resp="$(GH_TOKEN="${RPM_REPO_DISPATCH_TOKEN}" gh api repos/dagnodes/pkgs --jq .full_name 2>&1)"; then
+            echo "::error::RPM_REPO_DISPATCH_TOKEN cannot read dagnodes/pkgs: ${resp}. The token is invalid, expired, or lacks access. Create a fine-grained token with contents: write on dagnodes/pkgs and set it: gh secret set RPM_REPO_DISPATCH_TOKEN --env release -R ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+
+      - name: Install podman + rpm
+        run: sudo apt-get update && sudo apt-get install -y podman rpm
+
+      # Export the PUBLISHED public key on the runner, straight from the signing secret, into the
+      # payload source path the spec installs (%{_gpgkeyfile}) and the runner re-verify reads. The
+      # public key bytes are toolchain-independent, so exporting here (not in the container) keeps
+      # the key that the package SHIPS identical to the key that SIGNS it. The private key is
+      # imported into a tmpfs (RAM) keyring wiped on exit, never persistent disk.
+      - name: Export the org public key (payload + verify)
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          gnupghome="$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d)"
+          trap 'rm -rf "${gnupghome}"' EXIT
+          printf '%s\n' "${GPG_SIGNING_KEY}" | GNUPGHOME="${gnupghome}" gpg --batch --quiet --import
+          fpr="$(GNUPGHOME="${gnupghome}" gpg --batch --with-colons --list-secret-keys \
+                  | awk -F: '$1 == "fpr" { print $10; exit }')"
+          [[ -n "${fpr}" ]] || { echo "::error::no secret key after import"; exit 1; }
+          GNUPGHOME="${gnupghome}" gpg --batch --armor --export "${fpr}" > packaging/RPM-GPG-KEY-dagnodes-org
+          [[ -s packaging/RPM-GPG-KEY-dagnodes-org ]] || { echo "::error::exported public key is empty"; exit 1; }
+
+      # Prove the ENTIRE signing chain -- key, passphrase, rpmsign, verification -- on a throwaway
+      # RPM inside each distribution's container, BEFORE any release RPM is built. A wrong passphrase
+      # or a container where rpmsign silently no-ops fails the job here, while nothing is public.
+      # Secrets travel over stdin (printf is a builtin -- no argv exposure), never -e (podman
+      # records -e values in the on-disk container config).
+      - name: Prove the signing chain end-to-end (in-container)
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_SIGNING_PASSPHRASE: ${{ secrets.GPG_SIGNING_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          for target in ${RPM_TARGETS}; do
+            tag="${target%%=*}"; image="${target#*=}"
+            out="$(printf '%s\n%s\n' "${GPG_SIGNING_PASSPHRASE}" "${GPG_SIGNING_KEY}" \
+              | podman run --rm -i -v "${PWD}:/src" -w /src \
+                  "${image}" bash -eo pipefail -c '
+                    dnf -y install rpm-build rpm-sign gnupg2 >/dev/null
+                    packaging/sign-rpms.sh --secrets-stdin --selftest
+                  ')"
+            printf '%s\n' "${out}"
+            grep -q -- '--selftest OK' <<<"${out}" \
+              || { echo "::error::${tag}: sign-rpms.sh --selftest did not run"; exit 1; }
+          done
+
+      # Build the package with the real payload key and SIGN it inside each distribution's own
+      # container, so the rpm/gnupg toolchain that signs matches the one that verifies on the target
+      # host and the spec selects the family's .repo from that distribution's macros. The
+      # bind mount surfaces the signed RPM on the runner; the next step re-verifies it there as the
+      # fail-closed backstop.
+      - name: Build and sign release RPMs (in-container)
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_SIGNING_PASSPHRASE: ${{ secrets.GPG_SIGNING_PASSPHRASE }}
+          RPM_RELEASE: ${{ steps.relmode.outputs.rpm_release }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-rpms
+          for target in ${RPM_TARGETS}; do
+            tag="${target%%=*}"; image="${target#*=}"
+            out="$(printf '%s\n%s\n' "${GPG_SIGNING_PASSPHRASE}" "${GPG_SIGNING_KEY}" \
+              | podman run --rm -i -v "${PWD}:/src" -w /src \
+                  -e "TAG=${tag}" -e RPM_RELEASE \
+                  "${image}" bash -eo pipefail -c '
+                    dnf -y install rpm-build rpm-sign gnupg2 make >/dev/null
+                    make -C packaging rpm DIST=".${TAG}" RPM_RELEASE="${RPM_RELEASE}"
+                    packaging/sign-rpms.sh --secrets-stdin /tmp/pubkey.asc \
+                      packaging/rpmbuild/RPMS/noarch/*.${TAG}.noarch.rpm
+                  ')"
+            printf '%s\n' "${out}"
+            grep -q 'signed and verified' <<<"${out}" \
+              || { echo "::error::${tag}: sign-rpms.sh did not sign the RPM"; exit 1; }
+            cp packaging/rpmbuild/RPMS/noarch/*."${tag}".noarch.rpm dist-rpms/
+          done
+          echo "signed:"; ls -1 dist-rpms
+
+      # Re-verify every signed RPM on the runner against the runner-exported public key -- if the
+      # in-container signing did not actually persist to the host, this fails closed instead of
+      # publishing unsigned packages. Require a validating signature LINE (rpmkeys -Kv), not just a
+      # zero exit; an unsigned package exits 0.
+      - name: Verify signatures on the runner
+        run: |
+          set -euo pipefail
+          verifydb="$(mktemp -d)"
+          rpmkeys --dbpath "${verifydb}" --import packaging/RPM-GPG-KEY-dagnodes-org
+          for rpm in dist-rpms/*.rpm; do
+            rpmkeys --dbpath "${verifydb}" -Kv "${rpm}" 2>&1 \
+              | grep -Eqi 'signature.*:[[:space:]]*OK[[:space:]]*$' \
+              || { echo "::error::${rpm} is not signed on the runner -- in-container signing did not persist"; exit 1; }
+          done
+          cp packaging/RPM-GPG-KEY-dagnodes-org dist-rpms/
+          echo "verified $(find dist-rpms -name '*.rpm' | wc -l) signed RPM(s) on the runner"
+
+      # Uploaded before the publish steps, so a failed publish still leaves the verified RPMs
+      # downloadable.
+      - name: Upload signed RPMs as a workflow artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: dagnodes-org-release-signed
+          path: dist-rpms/
+          retention-days: 14
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ steps.relmode.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          assets=(dist-rpms/*.noarch.rpm dist-rpms/RPM-GPG-KEY-dagnodes-org)
+          flags=(--title "${GITHUB_REF_NAME}" --generate-notes --verify-tag)
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            flags+=(--prerelease)
+          fi
+          # Idempotent: re-running the workflow after a failed publish-notify refreshes the existing
+          # release's assets instead of failing on the already-present tag.
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload --clobber "${GITHUB_REF_NAME}" "${assets[@]}"
+          else
+            gh release create "${GITHUB_REF_NAME}" "${flags[@]}" "${assets[@]}"
+          fi
+
+      # Notify the central dagnodes/pkgs repo to rebuild pkgs.dagnodes.org from this release. Final
+      # tags only: dagnodes/pkgs serves ^vX.Y.Z$ tags, so an -rc tag would rebuild only to drop the
+      # RC. The token is vetted in preflight, so a failure here is transient; retry with backoff,
+      # and the release is idempotent so a re-run re-fires it.
+      - name: Notify central RPM repository (pkgs.dagnodes.org)
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ secrets.RPM_REPO_DISPATCH_TOKEN }}
+        run: |
+          attempts=5
+          for attempt in $(seq 1 "${attempts}"); do
+            if gh api "repos/dagnodes/pkgs/dispatches" \
+                  -f "event_type=publish-rpm" \
+                  -F "client_payload[project]=${GITHUB_REPOSITORY}" \
+                  -F "client_payload[tag]=${GITHUB_REF_NAME}"; then
+              exit 0
+            fi
+            if [[ "${attempt}" -lt "${attempts}" ]]; then
+              echo "publish-notify attempt ${attempt}/${attempts} failed; retrying in $((attempt * 10))s" >&2
+              sleep $((attempt * 10))
+            fi
+          done
+          echo "::error::publish-notify to dagnodes/pkgs failed after ${attempts} attempts -- re-run this workflow to retry (idempotent)." >&2
+          exit 1
